@@ -57,9 +57,9 @@ Beta 支持 Loon Script v2 的 `request`、`response`、`cron`、`network-change
 
 会保留可映射的 `timeout`、`enable`、`requires_body`、`binary_body_mode` 和脚本参数。`binary_body_mode` 不等同于 `requires_body`，需要完整响应体时请在源脚本显式设置 `requires_body=true`。WASM、加密逻辑和脚本内容不会被解密或改写，只转换宿主配置。
 
-Surge/Shadowrocket 支持 Loon Rewrite Action 的 `reject*`、`response.json.*`、`*.body.*`、`*.header.*`、`redirect`、`url.replace`；JSON 映射为 Body Rewrite 的 jq，`jq_file` 由转换器服务端读取并内联。无法等价转换的条件或参数会提示，不会静默丢失。
+Surge/Shadowrocket/Stash 支持 Loon Rewrite Action 的 `reject*`、`response.json.*`（含对象/数组字面量）、`*.body.*`、`*.header.*`、`redirect`、`url.replace`（含 `as` URL 捕获组引用）；JSON 映射为 Body Rewrite 的 jq，`jq_file` 由转换器服务端读取并内联。无法等价转换的条件或参数会提示，不会静默丢失。
 
-不兼容项（如方法、响应状态码、Header 组合条件、`debug`）会进入提示。`network-changed` 映射为 Surge/Shadowrocket 的 `event-name=network-changed`，Stash 保留诊断；`img_url` 在 Loon 保留，Stash Generic 映射为 Tile `icon`，其他目标提示不支持。Shadowrocket 不支持 Generic/Tile Script；Stash 动态 `enable` 会转为注释。Loon 原生 v2 与旧式 Script 混排时保持源顺序。
+不兼容项（如方法、响应状态码、Header 组合条件、`debug`）会进入提示。`network-changed` 映射为 Surge/Shadowrocket 的 `event-name=network-changed` 及 Stash 的 `event.script`；`img_url` 在 Loon 保留，Stash Generic 映射为 Tile `icon`，其他目标提示不支持。Shadowrocket 不支持 Generic/Tile Script；Stash 动态 `enable` 会转为注释。Loon 原生 v2 与旧式 Script 混排时保持源顺序。
 
 Beta 模块使用官方 `main` 解析器，回归测试：
 
@@ -75,7 +75,7 @@ npm run test:loon-v2
 - **参数**：Surge `#!arguments`/`#!arguments-desc` 与 Loon `[Argument]` 转为 Stash 覆写参数（`arguments-version: 1`，iOS/tvOS 3.7+、macOS 4.4+），引用改为 `${args.name}`，可在 Stash 的「参数」中修改。Loon `select` 保留全部选项，`switch` 对应开关；单独作为脚本 `argument` 的布尔参数以字符串 `true`/`false` 选项声明，作为 `timeout` 的整数参数声明为 `value-type: integer`。旧版 Stash 可在转换链接加 `stashArgs=false`，按默认值写死。
 - **无法动态表达的部分**：Stash 脚本没有启停字段，`enable={参数}` 与 Surge 行首参数按默认值启用或注释，并给出提示；MitM 主机名参数的默认值含逗号时按默认值展开。
 - **响应脚本兼容**：Surge 脚本无参调用 `$done()` 表示不修改，Stash 的响应脚本这样放行后 App 会反复重试（例如 YouTube 评论加载不出来）。转换后的覆写里，响应脚本经 `script.hub/convert` 下载，脚本转换在原脚本外包一层，改为带回原始 body，原脚本内容不变；只处理覆写中引用的响应脚本。转换链接加 `stashDoneFix=false` 可关闭。
-- **其他映射**：`[Host]` → `hosts`（Loon `use-in-proxy=true` 同时写入 `proxy-hosts`；`server:`/`script:` 不支持）；文本/Base64 Map Local 与 Loon Mock → 原生 `mock`（远程文件仍使用 echo-response 脚本）；JSON 修改使用原生 jq Body Rewrite；Surge `[Panel]` 的标题、内容、图标、颜色、刷新间隔 → Tile；脚本 `engine=webview` → `webkit`；只保留 Stash 使用的元信息字段。
+- **其他映射**：`[Host]` → `hosts`（Loon `use-in-proxy=true` 同时写入 `proxy-hosts`；`server:`/`script:` 不支持）；文本/Base64 Map Local 与 Loon Mock → 原生 `mock`（远程文件仍使用 echo-response 脚本）；JSON 修改使用原生 jq Body Rewrite（并将 `IN(...)` 转为 Stash 内置 `jaq` 兼容的 `any(...)`）；`network-changed` 与 Stash 支持的事件脚本 → `event.script`；`DOMAIN-WILDCARD`、`DOMAIN-REGEX`、`GEOIP`、`PROTOCOL`、`NETWORK`、`SRC-IP`、`SRC-PORT`、`PROCESS-NAME`/`PROCESS-PATH` 及逻辑规则内嵌的 `DEST-PORT` → `DST-PORT`；Surge `[Panel]` 的标题、内容、图标、颜色、刷新间隔 → Tile；脚本 `engine=webview` → `webkit`（含 `cron.script`）；只保留 Stash 使用的元信息字段且去重 `category`。
 
 ## 鸣谢
 

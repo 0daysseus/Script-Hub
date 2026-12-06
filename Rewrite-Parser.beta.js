@@ -300,6 +300,7 @@ let BodyRewrite = []
 let MapLocal = []
 let script = []
 let cron = []
+let stashEvent = []
 let providers = []
 let stashHosts = [] //Stash hosts
 let stashProxyHosts = [] //Stash proxy-hosts
@@ -317,6 +318,7 @@ const policyRegex = /^(direct|reject-?(img|video|dict|array|drop|200|tinygif)?(-
 const mockRegex = /\s+(?:data-type|status-code|header|data|data-path|mock-data-is-base64)\s*=/
 
 const STASH_META_KEYS = ['name', 'desc', 'openUrl', 'author', 'homepage', 'icon', 'category', 'date', 'version']
+const STASH_EVENT_NAMES = new Set(['network-changed', 'engine-started', 'profile-reloaded', 'notification'])
 const STASH_ARGUMENTS_PLACEHOLDER = '#__SCRIPT_HUB_STASH_ARGUMENTS__'
 const TINY_GIF_BASE64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 
@@ -687,41 +689,59 @@ if (binaryInfo != null && binaryInfo.length > 0) {
       rw_redirect(x, mark)
     }
 
-    if (/\s((request|response)-body-json-jq)\s|\surl\sjsonjq-(response|request)-body/.test(_x)) {
-      let [_, regex, type, value] = _x.match(
+    if (!(delNoteSc && isCommented) && /\s((request|response)-body-json-jq)\s|\surl\sjsonjq-(response|request)-body/.test(_x)) {
+      const jqNoteK = isCommented ? '#' : ''
+      const jqMark = jqNoteK ? '' : getMark(y, body)
+      const jqSource = _x.trim().replace(/^(?:#|\/\/|;)\s*/, '')
+      const jqMatched = jqSource.match(
         /^(.*?)\s+?(?:url\s+?jsonjq-)?(request|response)-body(?:-json-jq)?\s+?(.*?)\s*$/
       )
-      if ((jqEnabled || isStashiOS) && (isSurgeiOS || isStashiOS || isShadowrocket)) {
-        const jqPath = getLoonJqPath(value)
-        if (jqPath != null) {
-          // 下载失败或为空时报告，不能输出空的或字面量 jq-path=... 表达式
-          const file = await loadLoonV2JqFile(jqPath)
-          if (file.reason) {
-            otherRule.push(`${_x} [${file.reason}]`)
-          } else {
-            rwbodyBox.push({ type: `http-${type}-jq`, regex, value: quoteSurgeJq(file.value), stashValue: file.value })
+      if (jqMatched) {
+        let [_, regex, type, value] = jqMatched
+        if ((jqEnabled || isStashiOS) && (isSurgeiOS || isStashiOS || isShadowrocket)) {
+          const jqPath = getLoonJqPath(value)
+          if (jqPath != null) {
+            // 下载失败或为空时报告，不能输出空的或字面量 jq-path=... 表达式
+            const file = await loadLoonV2JqFile(jqPath)
+            if (file.reason) {
+              if (!jqNoteK) otherRule.push(`${_x} [${file.reason}]`)
+            } else {
+              rwbodyBox.push({
+                type: `http-${type}-jq`,
+                regex,
+                value: quoteSurgeJq(file.value),
+                stashValue: file.value,
+                mark: jqMark,
+                noteK: jqNoteK,
+              })
+            }
+          } else if (value) {
+            value = value.replace(/\s+\/\//g, '//')
+            rwbodyBox.push({
+              type: `http-${type}-jq`,
+              regex,
+              value: value.startsWith("'") && value.endsWith("'") ? value : `'${value}'`,
+              mark: jqMark,
+              noteK: jqNoteK,
+            })
           }
-        } else if (value) {
-          value = value.replace(/\s+\/\//g, '//')
-          rwbodyBox.push({
-            type: `http-${type}-jq`,
-            regex,
-            value: value.startsWith("'") && value.endsWith("'") ? value : `'${value}'`,
-          })
-        }
-      } else if (isLooniOS) {
-        if (/body-json-jq/.test(_x)) {
-          URLRewrite.push(_x)
-        } else {
-          URLRewrite.push(
-            `${regex} ${type}-body-json-jq ${value.startsWith("'") && value.endsWith("'") ? value : `'${value}'`}`
-          )
+        } else if (isLooniOS) {
+          if (/body-json-jq/.test(_x)) {
+            URLRewrite.push(jqMark + (jqNoteK ? `#${jqSource}` : jqSource))
+          } else {
+            URLRewrite.push(
+              `${jqMark}${jqNoteK}${regex} ${type}-body-json-jq ${value.startsWith("'") && value.endsWith("'") ? value : `'${value}'`}`
+            )
+          }
         }
       }
     }
 
     if (/\s((request|response)-body-(json-(add|del|replace)|replace-regex))\s/.test(x)) {
-      let [_, regex, __, httpType, action, ___, suffix] = x.match(
+      const bodyNoteK = isNoteK(x)
+      const bodyMark = bodyNoteK ? '' : getMark(y, body)
+      const bodyLine = x.replace(/^#\s*/, '')
+      let [_, regex, __, httpType, action, ___, suffix] = bodyLine.match(
         /^(.*?)\s+?((request|response)-body-(json-(add|del|replace)|replace-regex))\s+?(.*?)\s*$/
       )
       const suffixArray = suffix.split(/\s+/)
@@ -742,6 +762,8 @@ if (binaryInfo != null && binaryInfo.length > 0) {
               parseLoonKey(key),
               ['json-add', 'json-replace'].includes(action) ? parseLoonValue(value) : parseLoonKey(value),
             ])
+          } else if (action === 'replace-regex') {
+            newSuffixArray.push([parseLoonKey(key)])
           }
         }
       }
@@ -758,12 +780,20 @@ if (binaryInfo != null && binaryInfo.length > 0) {
               type: `${jstype}-jq`,
               regex: jsptn,
               value: `'setpath(${JSON.stringify(paths)}; ${JSON.stringify(item[1])})'`,
+              mark: bodyMark,
+              noteK: bodyNoteK,
             })
           })
         } else if (action === 'json-del') {
           newSuffixArray.forEach(item => {
             const paths = parseJsonPath(item)
-            rwbodyBox.push({ type: `${jstype}-jq`, regex: jsptn, value: `'delpaths([${JSON.stringify(paths)}])'` })
+            rwbodyBox.push({
+              type: `${jstype}-jq`,
+              regex: jsptn,
+              value: `'delpaths([${JSON.stringify(paths)}])'`,
+              mark: bodyMark,
+              noteK: bodyNoteK,
+            })
           })
         } else if (action === 'json-replace') {
           newSuffixArray.forEach(item => {
@@ -776,6 +806,8 @@ if (binaryInfo != null && binaryInfo.length > 0) {
               value: `'if (getpath(${JSON.stringify(parant)}) | has(${
                 /^\d+$/.test(last) ? last : `"${last}"`
               })) then (setpath(${JSON.stringify(paths)}; ${JSON.stringify(item[1])})) else . end'`,
+              mark: bodyMark,
+              noteK: bodyNoteK,
             })
           })
         } else {
@@ -783,15 +815,25 @@ if (binaryInfo != null && binaryInfo.length > 0) {
           newSuffixArray = newSuffixArray.map(item =>
             item.map(value => (value === '' || /\s/.test(value) ? quoteSurgeField(value) : value)).join(' ')
           )
-          rwbodyBox.push({ type: jstype, regex: jsptn, value: newSuffixArray.join(' ') })
+          rwbodyBox.push({
+            type: jstype,
+            regex: jsptn,
+            value: newSuffixArray.join(' '),
+            mark: bodyMark,
+            noteK: bodyNoteK,
+          })
         }
       } else if (jqEnabled && isLooniOS) {
-        URLRewrite.push(x)
+        URLRewrite.push(bodyMark + x)
       } else {
         // console.log(JSON.stringify(args, null, 2))
-        const index = jsBox.findIndex(i => i.jsurl === jsurl && i.jstype === jstype && i.jsptn === jsptn)
+        const index = jsBox.findIndex(
+          i => i.jsurl === jsurl && i.jstype === jstype && i.jsptn === jsptn && (i.noteK || '') === bodyNoteK
+        )
         if (index === -1) {
           jsBox.push({
+            mark: bodyMark,
+            noteK: bodyNoteK,
             jsname: `body_rewrite_${y}`,
             jstype,
             jsptn,
@@ -1292,6 +1334,7 @@ if (binaryInfo != null && binaryInfo.length > 0) {
         modInfoObj['icon'] = /\//.test(icon) ? icon : await getIcon(icon)
       }
 
+      const emittedMetaKeys = new Set()
       for (let key in modInfoObj) {
         if (modInfoObj[key]) {
           let value = modInfoObj[key],
@@ -1300,6 +1343,7 @@ if (binaryInfo != null && binaryInfo.length > 0) {
             value = value.toLowerCase()
             value = value.includes('mac') ? (value.includes('ios') ? ((delsystem = true), 'mac') : 'mac') : 'ios'
           } else if (isLooniOS && key == 'category') {
+            if (modInfoObj['tag']) continue
             key = 'tag'
           } else if (!isLooniOS && key == 'tag') {
             key = 'category'
@@ -1310,8 +1354,14 @@ if (binaryInfo != null && binaryInfo.length > 0) {
           }
           // 覆写顶层的其他键会被合并进 Stash 配置，只保留 Stash 用于展示的元信息
           if (isStashiOS && !STASH_META_KEYS.includes(key)) continue
-          let info = !isStashiOS ? '#!' + key + '=' + value : key + ': |-\n  ' + value
-          !delsystem && modInfo.push(info)
+          if (emittedMetaKeys.has(key)) continue
+          let info = !isStashiOS
+            ? '#!' + key + '=' + value
+            : key + ': |-\n  ' + `${value}`.replace(/\r?\n/g, '\n  ')
+          if (!delsystem) {
+            emittedMetaKeys.add(key)
+            modInfo.push(info)
+          }
         }
       }
 
@@ -1370,6 +1420,9 @@ if (binaryInfo != null && binaryInfo.length > 0) {
     if (/de?st-port/i.test(ruletype)) {
       ruletype = isSurgeiOS || isLooniOS ? 'DEST-PORT' : 'DST-PORT'
     }
+    if (/^src-ip-cidr$/i.test(ruletype) && isStashiOS) {
+      ruletype = 'SRC-IP'
+    }
     if (/reject-video/i.test(rulepolicy) && !isLooniOS) {
       rulepolicy = 'REJECT-TINYGIF'
     }
@@ -1427,8 +1480,13 @@ if (binaryInfo != null && binaryInfo.length > 0) {
     } else if (/^(?:and|or|not)$/i.test(ruletype) && !isStashiOS) {
       rules.push(ori)
     } else if (/^(?:and|or|not)$/i.test(ruletype) && isStashiOS) {
-      rules.push(mark + noteK2 + '- ' + ori)
-    } else if (/(?:^domain$|domain-suffix|domain-keyword|ip-|de?st-port|^user-agent$)/i.test(ruletype) && isStashiOS) {
+      rules.push(mark + noteK2 + '- ' + normalizeStashLogicalRule(ori, modistatus == 'yes' ? rulepolicy : ''))
+    } else if (
+      /^(?:domain(?:-suffix|-keyword|-wildcard|-regex)?|geoip|ip-(?:asn|cidr6?)|dst-port|src-ip|src-port|protocol|network|process-(?:name|path)|user-agent)$/i.test(
+        ruletype
+      ) &&
+      isStashiOS
+    ) {
       rules.push(mark + noteK2 + '- ' + ruletype + ',' + rulevalue + ',' + rulepolicy + rulenore)
     } else if (/src-port/i.test(ruletype) && (isSurgeiOS || isLooniOS)) {
       rules.push(mark + noteK + ruletype + ',' + rulevalue + ',' + rulepolicy + rulepm)
@@ -1452,6 +1510,8 @@ if (binaryInfo != null && binaryInfo.length > 0) {
       }
 
       URLRewrite.push(mark + noteK4 + '- >-' + noteKn6 + rulevalue + ' - reject' + Urx2Reject)
+    } else if (/url-regex/i.test(ruletype) && isStashiOS) {
+      rules.push(mark + noteK2 + '- ' + ruletype + ',' + rulevalue + ',' + rulepolicy)
     } else {
       otherRule.push(ori)
     }
@@ -1930,18 +1990,20 @@ if (binaryInfo != null && binaryInfo.length > 0) {
   }
 
   if (isStashiOS && jsBox.length > 0) {
-    //处理脚本名字
+    //处理脚本名字；request 与 response 共用同一 URL 且开启 stashDoneFix 时 provider URL 不同，按最终 URL 分组避免重复键
     let urlMap = {}
 
     for (let i = 0; i < jsBox.length; i++) {
-      let url = jsBox[i].jsurl
+      const rawType = jsBox[i].jstype.replace(/http-/, '')
+      const providerUrl = rawType == 'response' && stashDoneFixEnabled ? toStashDoneFixUrl(jsBox[i].jsurl) : jsBox[i].jsurl
       jsBox[i].sourceName = jsBox[i].jsname
+      jsBox[i].providerUrl = providerUrl
       jsBox[i].jsname = jsBox[i].jsname + '_' + jsBox[i].num
 
-      if (urlMap[url]) {
-        jsBox[i].jsname = urlMap[url]
+      if (urlMap[providerUrl]) {
+        jsBox[i].jsname = urlMap[providerUrl]
       } else {
-        urlMap[url] = jsBox[i].jsname
+        urlMap[providerUrl] = jsBox[i].jsname
       }
     }
 
@@ -2006,15 +2068,15 @@ if (binaryInfo != null && binaryInfo.length > 0) {
       timeout = reJsValue(timeoutt || 'null', timeoutv, jsname, ori, timeout)
 
       engine = reJsValue(enginet || 'null', enginev, jsname, ori, jsBox[i].engine || '')
-      // Surge 的 webview 对应 Stash 的 webkit；Stash 只为 request/response 脚本提供 engine
+      // Surge 的 webview 对应 Stash 的 webkit；Stash 为 request/response 和 cron 脚本提供 engine
       engine = { auto: 'auto', jsc: 'jsc', webkit: 'webkit', webview: 'webkit' }[`${engine}`.trim().toLowerCase()]
-      engine = engine && /request|response/.test(jstype) ? noteKn6 + 'engine: ' + engine : ''
+      engine = engine && /request|response|cron/.test(jstype) ? noteKn6 + 'engine: ' + engine : ''
 
       jsarg =
         jsarg && jstype == 'generic'
-          ? noteKn4 + 'argument: |-' + noteKn6 + jsarg
+          ? noteKn4 + 'argument: |-' + noteKn6 + jsarg.replace(/\r?\n/g, noteKn6)
           : jsarg && jstype != 'generic'
-            ? noteKn6 + 'argument: |-' + noteKn8 + jsarg
+            ? noteKn6 + 'argument: |-' + noteKn8 + jsarg.replace(/\r?\n/g, noteKn8)
             : ''
 
       timeout =
@@ -2031,9 +2093,8 @@ if (binaryInfo != null && binaryInfo.length > 0) {
             '- match: ' +
             jsptn +
             noteKn6 +
-            'name: "' +
-            jsname +
-            '"' +
+            'name: ' +
+            JSON.stringify(jsname) +
             noteKn6 +
             'type: ' +
             jstype +
@@ -2045,14 +2106,16 @@ if (binaryInfo != null && binaryInfo.length > 0) {
             jsarg
         )
         if (!stashDisabled) {
-          const providerUrl = jstype == 'response' && stashDoneFixEnabled ? toStashDoneFixUrl(jsurl) : jsurl
-          providers.push(`${noteK2}"` + jsname + '":' + `${noteKn4}url: ` + providerUrl + `${noteKn4}interval: 86400`)
+          providers.push(`${noteK2}${JSON.stringify(jsname)}:${noteKn4}url: ${jsBox[i].providerUrl}${noteKn4}interval: 86400`)
         }
       }
       if (jstype == 'cron') {
-        cron.push(mark + `${noteK4}- name: "` + jsname + `"${noteKn6}cron: ` + cronexp + `${timeout}` + jsarg)
+        cron.push(
+          mark +
+            `${noteK4}- name: ${JSON.stringify(jsname)}${noteKn6}cron: ${formatStashCronScalar(cronexp)}${engine}${timeout}${jsarg}`
+        )
         if (!stashDisabled) {
-          providers.push(`${noteK2}"` + jsname + '":' + `${noteKn4}url: ` + jsurl + `${noteKn4}interval: 86400`)
+          providers.push(`${noteK2}${JSON.stringify(jsname)}:${noteKn4}url: ${jsurl}${noteKn4}interval: 86400`)
         }
       }
       if (jstype == 'generic') {
@@ -2064,7 +2127,7 @@ if (binaryInfo != null && binaryInfo.length > 0) {
           ? otherRule.push(ori)
           : tiles.push(
               mark +
-                `${noteK2}- name: "${jsname}"${noteKn4}interval: ${tileInterval}` +
+                `${noteK2}- name: ${JSON.stringify(jsname)}${noteKn4}interval: ${tileInterval}` +
                 tileField('title', panel?.title || jsBox[i].sourceName) +
                 tileField('content', panel?.content) +
                 tileField('icon', panel?.icon || tilesicon) +
@@ -2073,12 +2136,25 @@ if (binaryInfo != null && binaryInfo.length > 0) {
             )
         ;/^generic\s/.test(ori) && !loonV2NormalizedLines.has(ori)
           ? ''
-          : !stashDisabled && providers.push(`${noteK2}"${jsname}":${noteKn4}url: ${jsurl}${noteKn4}interval: 86400`)
+          : !stashDisabled && providers.push(`${noteK2}${JSON.stringify(jsname)}:${noteKn4}url: ${jsurl}${noteKn4}interval: 86400`)
       }
-      if (/network-changed|event|rule|dns/i.test(jstype)) {
-        otherRule.push(
-          jsBox[i].loonV2 ? `${ori} [Loon v2: Stash 不支持该触发器]` : ori
-        )
+      if (/^(?:network-changed|event)$/i.test(jstype)) {
+        const stashEventName =
+          /^network-changed$/i.test(jstype)
+            ? 'network-changed'
+            : `${jsBox[i].eventname || ''}`.trim().toLowerCase()
+        if (STASH_EVENT_NAMES.has(stashEventName)) {
+          stashEvent.push(
+            mark + `${noteK4}- name: ${JSON.stringify(jsname)}${noteKn6}event: ${stashEventName}${timeout}${jsarg}`
+          )
+          if (!stashDisabled) {
+            providers.push(`${noteK2}${JSON.stringify(jsname)}:${noteKn4}url: ${jsurl}${noteKn4}interval: 86400`)
+          }
+        } else {
+          otherRule.push(jsBox[i].loonV2 ? `${ori} [Loon v2: Stash 不支持该触发器]` : ori)
+        }
+      } else if (/rule|dns/i.test(jstype)) {
+        otherRule.push(jsBox[i].loonV2 ? `${ori} [Loon v2: Stash 不支持该触发器]` : ori)
       }
     } //for循环
   } //是Stash的脚本输出
@@ -2170,6 +2246,7 @@ ${MITM}
       let StashBodyRewrite = []
       for (let i = 0; i < rwbodyBox.length; i++) {
         const { type, regex, value, stashValue, mark = '', noteK = '' } = rwbodyBox[i]
+        const disabled = noteK === '#' || mark === '#'
         let expression = stashValue
         if (expression == null && /-jq$/.test(type)) {
           expression = value.replace(/^"(.+)"$/, '$1').replace(/^'(.+)'$/, '$1')
@@ -2177,13 +2254,17 @@ ${MITM}
           // Surge 用引号包裹含空格的正则/替换值；Stash 按空白分隔参数，需逐个去掉引号
           const fields = splitLegacyLoonV2Fields(value).map(unquoteStashField)
           if (fields.length % 2 !== 0 || fields.some(field => !field || /\s/.test(field))) {
-            otherRule.push(`${type} ${regex} ${value} [Stash 正则 Body Rewrite 无法可靠表示空参数或包含空白的参数]`)
+            if (!disabled) {
+              otherRule.push(`${type} ${regex} ${value} [Stash 正则 Body Rewrite 无法可靠表示空参数或包含空白的参数]`)
+            }
             continue
           }
           expression = fields.join(' ')
         }
+        if (/-jq$/.test(type)) {
+          expression = normalizeStashJqExpression(expression)
+        }
         const line = `${normalizeTargetUrlPattern(regex)} ${type.replace(/^http-/, '').replace(/^(request|response)$/, '$1-replace-regex')} ${expression}`
-        const disabled = noteK === '#' || mark === '#'
         StashBodyRewrite.push(
           disabled
             ? `    # - >-\n    #   ${line}`
@@ -2227,6 +2308,8 @@ ${script}
 
       cron = (cron[0] || '') && `cron:\n  script:\n${cron.join('\n')}`
 
+      stashEvent = (stashEvent[0] || '') && `event:\n  script:\n${stashEvent.join('\n')}`
+
       providers = (providers[0] || '') && `script-providers:\n${providers.join('\n')}`
 
       stashHosts = (stashHosts[0] || '') && `hosts:\n${stashHosts.join('\n')}`
@@ -2248,6 +2331,8 @@ ${httpFrame}
 ${tiles}
 
 ${cron}
+
+${stashEvent}
 
 ${providers}
 
@@ -2395,7 +2480,7 @@ function isCommentedRuleLine(line) {
     /^http-(?:request|response)(?:-jq)?\s+/i.test(source) ||
     /^(?:\^|https?:\/\/).+\s+url\s+/i.test(source) ||
     /\s+url\s+(?:reject|302|307|header|(?:request|response)-)/i.test(source) ||
-    /\s+(?:request|response)-(?:header|body)(?:-json)?(?:-jq)?\s+/i.test(source)
+    /\s+(?:request|response)-(?:header|body)(?:-replace-regex|-json(?:-(?:add|del|replace|jq))?)?(?:-jq)?\s+/i.test(source)
   )
 }
 
@@ -2643,9 +2728,16 @@ function readLoonV2Regex(value) {
   if (closing === -1) return { reason: 'URL 正则缺少结束分隔符 /' }
 
   const pattern = raw.slice(1, closing)
-  const flags = raw.slice(closing + 1).trim()
-  if (/[&|]|\$\{/.test(flags)) {
+  const trailing = raw.slice(closing + 1).trim()
+  if (/[&|]|\$\{/.test(trailing)) {
     return { reason: 'URL 条件包含方法、状态码、Header 或额外逻辑条件，当前无法等价转换' }
+  }
+  let flags = trailing
+  let captureName = ''
+  const asMatch = trailing.match(/^(?:([A-Za-z]+)\s+)?as\s+([A-Za-z_][A-Za-z0-9_]*)$/i)
+  if (asMatch) {
+    flags = asMatch[1] || ''
+    captureName = asMatch[2]
   }
   if (!/^[ims]*$/.test(flags) || new Set(flags).size !== flags.length) {
     return { reason: '仅支持 Loon v2 的 i、m、s 正则标记' }
@@ -2658,7 +2750,7 @@ function readLoonV2Regex(value) {
     .split('')
     .map(flag => flag)
     .join('')
-  return { pattern: modifiers ? `(?${modifiers})${pattern}` : pattern }
+  return { pattern: modifiers ? `(?${modifiers})${pattern}` : pattern, captureName }
 }
 
 function normalizeLoonV2Template(value, targetApp) {
@@ -2861,6 +2953,9 @@ function normalizeLoonV2ScriptLine(line, targetApp) {
     if (!triggerMatch) return { unsupported: true, reason: `${type} 缺少 if 条件` }
     const condition = parseLoonV2UrlCondition(triggerMatch[1])
     if (condition.reason) return { unsupported: true, reason: condition.reason }
+    if (condition.captureName && new RegExp(`\\$\\{${escapeRegExp(condition.captureName)}\\.\\d+\\}`).test(jsarg)) {
+      return { unsupported: true, reason: '脚本参数暂不支持引用 URL 条件正则捕获变量' }
+    }
     legacyTrigger = `${type === 'request' ? 'http-request' : 'http-response'} ${condition.pattern}`
   } else if (type === 'cron') {
     const cronMatch = trigger.match(/^cron\s+([\s\S]+)$/i)
@@ -2877,13 +2972,10 @@ function normalizeLoonV2ScriptLine(line, targetApp) {
       legacyTrigger = `cron ${JSON.stringify(cronExpression)}`
     }
   } else if (/^network-changed$/i.test(trigger)) {
-    if (targetApp === 'surge-module' || targetApp === 'shadowrocket-module') {
-      legacyTrigger = 'event event-name=network-changed'
+    if (targetApp === 'surge-module' || targetApp === 'shadowrocket-module' || targetApp === 'stash-stoverride') {
+      legacyTrigger = 'event event-name=network-changed,'
     } else {
       legacyTrigger = 'network-changed'
-      if (targetApp === 'stash-stoverride') {
-        warnings.push('network-changed 在 Stash 中没有等价触发器，已保留为诊断项')
-      }
     }
   } else if (/^generic$/i.test(trigger)) {
     legacyTrigger = 'generic'
@@ -3255,20 +3347,38 @@ function parseLoonV2JsonPaths(value) {
   }
   const paths = parsed.values.map(item => parseJsonPath(item))
   if (paths.some(path => path.length === 0)) return { reason: 'JSON 路径格式无效' }
-  return { paths }
+  return { paths, isArray: parsed.isArray }
 }
 
-function parseLoonV2JsonValues(value) {
+function parseLoonV2JsonValue(value, field) {
   const raw = `${value ?? ''}`.trim()
-  if (!raw.startsWith('[') || !raw.endsWith(']')) {
-    const parsed = parseLoonV2Literal(raw, 'JSON 值')
+  const stringValue = unwrapLoonV2String(raw)
+  if (stringValue != null) return { value: stringValue }
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed === null || typeof parsed === 'boolean' || typeof parsed === 'number' || typeof parsed === 'object') {
+      return { value: parsed }
+    }
+  } catch (e) {
+    // 继续返回统一的诊断信息。
+  }
+  return { reason: `${field} 必须是固定 JSON 值（字符串、数字、Boolean、null、对象或数组）` }
+}
+
+function parseLoonV2JsonValues(value, isBatchArray = false) {
+  const raw = `${value ?? ''}`.trim()
+  if (!isBatchArray) {
+    const parsed = parseLoonV2JsonValue(raw, 'JSON 值')
     return parsed.reason ? parsed : { values: [parsed.value] }
+  }
+  if (!raw.startsWith('[') || !raw.endsWith(']')) {
+    return { reason: '批量 JSON 路径对应的值必须是数组' }
   }
   const inner = raw.slice(1, -1).trim()
   if (!inner) return { values: [] }
   const values = []
   for (const item of splitLoonV2TopLevel(inner)) {
-    const parsed = parseLoonV2Literal(item, 'JSON 值')
+    const parsed = parseLoonV2JsonValue(item, 'JSON 值')
     if (parsed.reason) return parsed
     values.push(parsed.value)
   }
@@ -3348,6 +3458,225 @@ function stripJqComments(text) {
       return line
     })
     .join('\n')
+}
+
+// Stash 内置的 jq 引擎（jaq）未定义标准库过滤器 IN/1、IN/2；将其等价改写为 any(...)，
+// 同时兼容 jaq 与 jq。
+function normalizeStashJqExpression(expression) {
+  const source = `${expression ?? ''}`
+  if (!/\bIN\s*\(/.test(source) || /\bdef\s+IN\s*\(/.test(source)) return source
+
+  const findClosingParen = (str, openIndex) => {
+    const stack = [{ kind: 'code', parens: 0, brackets: 0, braces: 0 }]
+    for (let i = openIndex; i < str.length; i++) {
+      const top = stack[stack.length - 1]
+      const char = str[i]
+      if (top.kind === 'string') {
+        if (char === '\\') {
+          if (str[i + 1] === '(') {
+            stack.push({ kind: 'interp', parens: 1, brackets: 0, braces: 0 })
+            i++
+          } else {
+            i++
+          }
+        } else if (char === '"') {
+          stack.pop()
+        }
+        continue
+      }
+      if (char === '"') {
+        stack.push({ kind: 'string' })
+      } else if (char === '(') {
+        top.parens++
+      } else if (char === ')') {
+        top.parens--
+        if (top.kind === 'interp' && top.parens === 0) {
+          stack.pop()
+        } else if (stack.length === 1 && top.parens === 0) {
+          return i
+        }
+      } else if (char === '[') {
+        top.brackets++
+      } else if (char === ']') {
+        top.brackets = Math.max(0, top.brackets - 1)
+      } else if (char === '{') {
+        top.braces++
+      } else if (char === '}') {
+        top.braces = Math.max(0, top.braces - 1)
+      }
+    }
+    return -1
+  }
+
+  const splitTopLevelSemicolon = str => {
+    const parts = []
+    let start = 0
+    const stack = [{ kind: 'code', parens: 0, brackets: 0, braces: 0 }]
+    for (let i = 0; i < str.length; i++) {
+      const top = stack[stack.length - 1]
+      const char = str[i]
+      if (top.kind === 'string') {
+        if (char === '\\') {
+          if (str[i + 1] === '(') {
+            stack.push({ kind: 'interp', parens: 1, brackets: 0, braces: 0 })
+            i++
+          } else {
+            i++
+          }
+        } else if (char === '"') {
+          stack.pop()
+        }
+        continue
+      }
+      if (char === '"') {
+        stack.push({ kind: 'string' })
+      } else if (char === '(') {
+        top.parens++
+      } else if (char === ')') {
+        top.parens--
+        if (top.kind === 'interp' && top.parens === 0) stack.pop()
+      } else if (char === '[') {
+        top.brackets++
+      } else if (char === ']') {
+        top.brackets = Math.max(0, top.brackets - 1)
+      } else if (char === '{') {
+        top.braces++
+      } else if (char === '}') {
+        top.braces = Math.max(0, top.braces - 1)
+      } else if (char === ';' && stack.length === 1 && top.parens === 0 && top.brackets === 0 && top.braces === 0) {
+        parts.push(str.slice(start, i).trim())
+        start = i + 1
+      }
+    }
+    parts.push(str.slice(start).trim())
+    return parts
+  }
+
+  let output = ''
+  const stack = [{ kind: 'code', parens: 0 }]
+  for (let i = 0; i < source.length; i++) {
+    const top = stack[stack.length - 1]
+    const char = source[i]
+    if (top.kind === 'string') {
+      if (char === '\\' && source[i + 1] === '(') {
+        output += '\\('
+        stack.push({ kind: 'interp', parens: 1 })
+        i++
+      } else if (char === '\\' && i + 1 < source.length) {
+        output += source.slice(i, i + 2)
+        i++
+      } else {
+        output += char
+        if (char === '"') stack.pop()
+      }
+      continue
+    }
+    if (char === '"') {
+      output += char
+      stack.push({ kind: 'string' })
+      continue
+    }
+    if (top.kind === 'interp') {
+      if (char === '(') top.parens++
+      else if (char === ')') {
+        top.parens--
+        if (top.parens === 0) {
+          output += char
+          stack.pop()
+          continue
+        }
+      }
+    }
+    if (
+      char === 'I' &&
+      source[i + 1] === 'N' &&
+      (i === 0 || !/[A-Za-z0-9_.]/.test(source[i - 1])) &&
+      !/\bdef\s+$/.test(source.slice(0, i))
+    ) {
+      let j = i + 2
+      while (j < source.length && /\s/.test(source[j])) j++
+      if (source[j] === '(') {
+        const closeIndex = findClosingParen(source, j)
+        if (closeIndex !== -1) {
+          const args = splitTopLevelSemicolon(source.slice(j + 1, closeIndex))
+          if (args.length === 1 && args[0]) {
+            output += `any((${normalizeStashJqExpression(args[0])}) == .; .)`
+            i = closeIndex
+            continue
+          }
+          if (args.length === 2 && args[0] && args[1]) {
+            output += `any((${normalizeStashJqExpression(args[0])}) == (${normalizeStashJqExpression(args[1])}); .)`
+            i = closeIndex
+            continue
+          }
+        }
+      }
+    }
+    output += char
+  }
+  return output
+}
+
+// Stash 逻辑规则子规则不支持 DEST-PORT / SRC-IP-CIDR，需与顶层规则一致归一化，并去掉已注释前导 #
+function normalizeStashLogicalRule(ori, overridePolicy = '') {
+  let rule = `${ori ?? ''}`
+    .trim()
+    .replace(/^#\s*/, '')
+    .replace(/\(\s*DEST-PORT\s*,/gi, '(DST-PORT,')
+    .replace(/\(\s*SRC-IP-CIDR\s*,/gi, '(SRC-IP,')
+    .replace(/,\s*extended-matching\b/gi, '')
+  const closeIdx = rule.lastIndexOf(')')
+  if (closeIdx === -1) return rule
+  const head = rule.slice(0, closeIdx + 1)
+  const tailParts = rule
+    .slice(closeIdx + 1)
+    .split(',')
+    .slice(1)
+    .map(part => part.trim())
+    .filter(Boolean)
+  if (tailParts.length === 0) return rule
+  let policy = overridePolicy || tailParts[0]
+  if (/^reject-/i.test(policy)) policy = 'REJECT'
+  const options = tailParts.slice(1).filter(opt => /^(?:no-resolve|no-track)$/i.test(opt))
+  return `${head},${[policy, ...options].join(',')}`
+}
+
+// Cron 表达式常以 * 或 ? 开头，在 YAML 中必须加引号避免被解析为别名或映射键；纯参数占位符保持原样
+function formatStashCronScalar(value) {
+  const text = `${value ?? ''}`.trim()
+  if (!text) return ''
+  if (/^(?:\{\{\{[^{}]+\}\}\}|\{[^{}]+\}|\$\{args\.[A-Za-z][A-Za-z0-9_]*\})$/.test(text)) return text
+  return JSON.stringify(text)
+}
+
+function convertLoonV2UrlCaptureReplacement(template, captureName, finalTargetApp) {
+  const source = `${template ?? ''}`
+  const isStash = finalTargetApp === 'stash-stoverride'
+  let output = ''
+  const matcher = /\$\{([^{}]+)\}|(\$)/g
+  let lastIndex = 0
+  let match
+  while ((match = matcher.exec(source))) {
+    output += source.slice(lastIndex, match.index)
+    lastIndex = matcher.lastIndex
+    if (match[1] != null) {
+      const expr = match[1].trim()
+      const captureMatch = captureName ? expr.match(new RegExp(`^${escapeRegExp(captureName)}\\.(\\d+)$`)) : null
+      if (captureMatch) {
+        const nextChar = source[lastIndex] || ''
+        output += isStash && /^\d$/.test(nextChar) ? `\${${captureMatch[1]}}` : `$${captureMatch[1]}`
+      } else if (expr.includes('.') || /^url$/i.test(expr)) {
+        return { reason: `URL 替换目标包含当前无法等价转换的 Loon v2 变量：\${${expr}}` }
+      } else {
+        output += match[0]
+      }
+    } else {
+      const nextChar = source[lastIndex] || ''
+      output += captureName && /[\d$]/.test(nextChar) ? '$$' : '$'
+    }
+  }
+  output += source.slice(lastIndex)
+  return { value: output }
 }
 
 async function loadLoonV2JqFile(url) {
@@ -3442,7 +3771,7 @@ async function normalizeLoonV2RewriteLine(line, targetApp, sourceNum, markOverri
   const lengths = boxes.map(box => box.length)
   let result
   try {
-    result = await normalizeLoonV2RewriteToSurge(line, 'surge-module', sourceNum, markOverride)
+    result = await normalizeLoonV2RewriteToSurge(line, 'surge-module', sourceNum, markOverride, targetApp)
     if (result?.handled && targetApp !== 'surge-module' && targetApp !== 'shadowrocket-module') {
       for (const rule of rwbodyBox.slice(lengths[2])) {
         if (rule.type.endsWith('-jq')) {
@@ -3474,7 +3803,7 @@ async function normalizeLoonV2RewriteLine(line, targetApp, sourceNum, markOverri
   }
 }
 
-async function normalizeLoonV2RewriteToSurge(line, targetApp, sourceNum, markOverride) {
+async function normalizeLoonV2RewriteToSurge(line, targetApp, sourceNum, markOverride, finalTargetApp = targetApp) {
   const source = `${line ?? ''}`.trim()
   if (!source || /^(#|;|\/\/)/.test(source)) return null
   const match = source.match(/^(request|response)\s+if\s+([\s\S]+?)\s+then\s+([\s\S]+)$/i)
@@ -3525,6 +3854,14 @@ async function normalizeLoonV2RewriteToSurge(line, targetApp, sourceNum, markOve
 
   for (const parsed of parsedActions) {
     const { name, args } = parsed
+    if (
+      condition.captureName &&
+      name !== 'redirect' &&
+      name !== 'url.replace' &&
+      args.some(arg => new RegExp(`\\$\\{${escapeRegExp(condition.captureName)}\\.\\d+\\}`).test(arg))
+    ) {
+      return { unsupported: true, reason: '条件正则捕获变量目前仅支持用于 url.replace 和 redirect' }
+    }
 
     if (/^reject(?:_(?:img|dict|array|video))?$/.test(name)) {
       if (phase !== 'request') return { unsupported: true, reason: `${name} 作用于 response 时不能用 Surge Map Local 等价表达` }
@@ -3589,7 +3926,7 @@ async function normalizeLoonV2RewriteToSurge(line, targetApp, sourceNum, markOve
         pushLoonV2JsonRewrite(phase, pattern, operation, paths.paths, [], mark)
       } else {
         if (args.length !== 2) return { unsupported: true, reason: `json.${operation} 需要路径和值` }
-        const values = parseLoonV2JsonValues(args[1])
+        const values = parseLoonV2JsonValues(args[1], paths.isArray)
         if (values.reason) return { unsupported: true, reason: values.reason }
         if (paths.paths.length !== values.values.length) {
           return { unsupported: true, reason: `json.${operation} 的路径和值数量不一致` }
@@ -3664,6 +4001,8 @@ async function normalizeLoonV2RewriteToSurge(line, targetApp, sourceNum, markOve
     }
 
     if (name === 'redirect' || name === 'url.replace') {
+      const rwMark = mark === '#' ? '' : mark
+      const rwNoteK = mark === '#' ? '#' : ''
       if (name === 'redirect') {
         if (args.length !== 2) return { unsupported: true, reason: 'redirect 需要 status 和 URL 两个参数' }
         const status = parseLoonV2Literal(args[0], 'redirect status')
@@ -3672,14 +4011,18 @@ async function normalizeLoonV2RewriteToSurge(line, targetApp, sourceNum, markOve
         if (![302, 307].includes(status.value) || typeof target.value !== 'string') {
           return { unsupported: true, reason: 'Surge 只支持 302/307 且 redirect URL 必须是字符串' }
         }
-        rwBox.push({ mark, noteK: '', rwptn: pattern, rwvalue: target.value, rwtype: `${status.value}` })
+        const resolved = convertLoonV2UrlCaptureReplacement(target.value, condition.captureName, finalTargetApp)
+        if (resolved.reason) return { unsupported: true, reason: resolved.reason }
+        rwBox.push({ mark: rwMark, noteK: rwNoteK, rwptn: pattern, rwvalue: resolved.value, rwtype: `${status.value}` })
       } else {
         if (args.length !== 1) return { unsupported: true, reason: 'url.replace 需要 replacement 参数' }
         const target = parseLoonV2Literal(args[0], 'url.replace replacement')
         if (target.reason || typeof target.value !== 'string') {
           return { unsupported: true, reason: target.reason || 'url.replace replacement 必须是字符串' }
         }
-        rwBox.push({ mark, noteK: '', rwptn: pattern, rwvalue: target.value, rwtype: 'header' })
+        const resolved = convertLoonV2UrlCaptureReplacement(target.value, condition.captureName, finalTargetApp)
+        if (resolved.reason) return { unsupported: true, reason: resolved.reason }
+        rwBox.push({ mark: rwMark, noteK: rwNoteK, rwptn: pattern, rwvalue: resolved.value, rwtype: 'header' })
       }
       continue
     }

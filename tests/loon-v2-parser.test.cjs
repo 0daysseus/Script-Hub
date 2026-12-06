@@ -420,16 +420,16 @@ test('Stash keeps real Rewrite and trigger limitations explicit', async () => {
     'response if ${url} ~= /bad-file/ then response.body.mock_file("json", "local.json", 200)',
     'response if ${url} ~= /bad-condition/ && ${response.status} == 200 then response.json.delete("ad")',
     'response if ${url} ~= /bad-space/ then response.body.replace(/old/, "two words")',
-    'network-changed then script("https://example.com/event.js")',
+    'bad-dns = type=dns, script-path=https://example.com/dns.js',
     'request if ${url} ~= /good-gif/ then reject_img(200)',
   ].join('\n'), 'stash-stoverride')
-  assert.doesNotMatch(body, /bad-file|bad-condition|bad-space|event.js/)
+  assert.doesNotMatch(body, /bad-file|bad-condition|bad-space|dns\.js/)
   assert.match(body, /good-gif - reject-img/)
   const text = JSON.stringify(notifications)
   assert.match(text, /本地 Map Local/)
   assert.match(text, /包含空白/)
   assert.match(text, /无法等价转换|只转换单一/)
-  assert.match(text, /Stash 不支持该触发器/)
+  assert.match(text, /bad-dns = type=dns/)
 })
 
 test('legacy Surge Script converts to native Loon v2 Script syntax', async () => {
@@ -858,7 +858,7 @@ test('empty keyword selectors do not filter every line', async () => {
   assert.doesNotMatch(body, /#DOMAIN,example\.com,DIRECT/)
 })
 
-test('Loon 3.5.3 DOMAIN-WILDCARD rules are preserved for Loon and Surge targets', async () => {
+test('Loon 3.5.3 DOMAIN-WILDCARD rules are preserved for Loon, Surge, and Stash targets', async () => {
   const source = [
     '#!name=domain wildcard',
     '[Rule]',
@@ -879,12 +879,16 @@ test('Loon 3.5.3 DOMAIN-WILDCARD rules are preserved for Loon and Surge targets'
   assert.match(surge.body, /DOMAIN-WILDCARD,node\[0-9\]\.example\.com,DIRECT/)
   assert.doesNotMatch(JSON.stringify(surge.notifications), /不支持以下内容|DOMAIN-WILDCARD/)
 
-  for (const target of ['shadowrocket-module', 'stash-stoverride']) {
-    const unsupported = await convert(source, target)
-    assert.doesNotMatch(unsupported.body, /DOMAIN-WILDCARD/)
-    assert.match(JSON.stringify(unsupported.notifications), new RegExp(`${target.split('-')[0]}不支持以下内容`))
-    assert.match(JSON.stringify(unsupported.notifications), /DOMAIN-WILDCARD/)
-  }
+  const stash = await convert(source, 'stash-stoverride')
+  assert.match(stash.body, /- DOMAIN-WILDCARD,\*\.example\.com,DIRECT/)
+  assert.match(stash.body, /- DOMAIN-WILDCARD,api\?\.example\.com,REJECT/)
+  assert.match(stash.body, /- DOMAIN-WILDCARD,node\[0-9\]\.example\.com,DIRECT/)
+  assert.doesNotMatch(JSON.stringify(stash.notifications), /不支持以下内容|DOMAIN-WILDCARD/)
+
+  const unsupported = await convert(source, 'shadowrocket-module')
+  assert.doesNotMatch(unsupported.body, /DOMAIN-WILDCARD/)
+  assert.match(JSON.stringify(unsupported.notifications), /shadowrocket不支持以下内容/)
+  assert.match(JSON.stringify(unsupported.notifications), /DOMAIN-WILDCARD/)
 })
 
 test('Loon Mac process rules are preserved only when the Loon Mac UA is present', async () => {
@@ -1010,18 +1014,35 @@ test('Loon v2 network-changed maps to a Surge event script', async () => {
     'network-changed then script("https://example.com/network.js") with tag="Network"',
     'surge-module'
   )
-  assert.match(body, /type=event/)
-  assert.match(body, /event-name=network-changed/)
-  assert.match(body, /script-path=https:\/\/example\.com\/network\.js/)
+  assert.match(body, /type=event, event-name=network-changed, script-path=https:\/\/example\.com\/network\.js/)
 })
 
-test('Stash reports Loon v2 network-changed instead of silently dropping it', async () => {
-  const { body, notifications } = await convert(
-    'network-changed then script("https://example.com/network.js")',
+test('Loon v2 network-changed and supported Surge events map to Stash event scripts', async () => {
+  const loon = await convert(
+    'network-changed then script("https://example.com/network.js") with tag="Network", timeout=15',
     'stash-stoverride'
   )
-  assert.doesNotMatch(body, /- match:/)
-  assert.match(JSON.stringify(notifications), /network-changed.*Stash.*诊断项/)
+  assert.doesNotMatch(loon.body, /- match:/)
+  assert.match(
+    loon.body,
+    /event:\n  script:\n    - name: "Network_\d+"\n      event: network-changed\n      timeout: 15/
+  )
+  assert.match(loon.body, /script-providers:\n  "Network_\d+":\n    url: https:\/\/example\.com\/network\.js/)
+  assert.doesNotMatch(JSON.stringify(loon.notifications), /不支持以下内容|诊断项/)
+
+  const surge = await convert(
+    [
+      '[Script]',
+      'boot = type=event, event-name=engine-started, script-path=https://example.com/boot.js',
+      'custom = type=event, event-name=unknown-event, script-path=https://example.com/unknown.js',
+    ].join('\n'),
+    'stash-stoverride',
+    {},
+    'surge-module'
+  )
+  assert.match(surge.body, /event:\n  script:\n    - name: "boot_\d+"\n      event: engine-started/)
+  assert.doesNotMatch(surge.body, /unknown\.js/)
+  assert.match(JSON.stringify(surge.notifications), /unknown-event/)
 })
 
 test('Loon keeps native v2 and legacy Script order when mixed', async () => {
@@ -1631,4 +1652,168 @@ hostname = %APPEND% example.com
 
   const surge = await convert(source, 'surge-module', {}, 'surge-module')
   assert.doesNotMatch(surge.body, /stashDoneFix/)
+})
+
+test('Stash deduplicates metadata keys when both #!category and #!tag are present', async () => {
+  const both = await convert(
+    [
+      '#!name=AdBlock',
+      '#!desc=Desc',
+      '#!category=PrimaryCategory',
+      '#!tag=TagOne, TagTwo',
+      '[Rule]',
+      'DOMAIN,ad.example.com,REJECT',
+    ].join('\n'),
+    'stash-stoverride'
+  )
+  assert.equal((both.body.match(/^category:/gm) || []).length, 1)
+  assert.match(both.body, /^category: \|-\n  PrimaryCategory$/m)
+  assert.doesNotMatch(both.body, /TagOne/)
+
+  const tagOnly = await convert(
+    ['#!name=TagOnly', '#!tag=FallbackCategory', '[Rule]', 'DOMAIN,ad.example.com,REJECT'].join('\n'),
+    'stash-stoverride'
+  )
+  assert.equal((tagOnly.body.match(/^category:/gm) || []).length, 1)
+  assert.match(tagOnly.body, /^category: \|-\n  FallbackCategory$/m)
+
+  const loon = await convert(
+    ['#!name=LoonMeta', '#!category=PrimaryCategory', '#!tag=NativeTag', '[Rule]', 'DOMAIN,ad.example.com,REJECT'].join(
+      '\n'
+    ),
+    'loon-plugin'
+  )
+  assert.equal((loon.body.match(/^#!tag=/gm) || []).length, 1)
+  assert.match(loon.body, /^#!tag=NativeTag$/m)
+})
+
+test('commented legacy Loon body rewrites stay commented in Stash and drop under del=true', async () => {
+  const source = [
+    '[Rewrite]',
+    '#^https?:\\/\\/www\\.pushplus\\.plus.* response-body-replace-regex (<head>) $1<style type="text/css"> div.x {display: none! important} </style />',
+    '# ^https?:\\/\\/vv\\.video\\.qq\\.com\\/getvinfo response-body-replace-regex &a=\\d &a=0',
+    '#^https?:\\/\\/jq\\.example\\.com\\/off response-body-json-jq .ad = []',
+    '^https?:\\/\\/live\\.example\\.com\\/ok response-body-replace-regex foo bar',
+  ].join('\n')
+
+  const kept = await convert(source, 'stash-stoverride')
+  assert.doesNotMatch(kept.body, /^\s+- >-\n\s+#\^https?/m)
+  assert.doesNotMatch(kept.body, /pushplus/)
+  assert.match(kept.body, /# - >-\n\s+#   \^https\?:\\\/\\\/vv\\\.video\\\.qq\\\.com\\\/getvinfo response-replace-regex &a=\\d &a=0/)
+  assert.match(kept.body, /# - >-\n\s+#   \^https\?:\\\/\\\/jq\\\.example\\\.com\\\/off response-jq \.ad = \[\]/)
+  assert.match(kept.body, /    - >-\n      \^https\?:\\\/\\\/live\\\.example\\\.com\\\/ok response-replace-regex foo bar/)
+  assert.doesNotMatch(JSON.stringify(kept.notifications), /不支持以下内容/)
+
+  const deleted = await convert(source, 'stash-stoverride', {}, 'loon-plugin', { del: 'true' })
+  assert.doesNotMatch(deleted.body, /pushplus|getvinfo|jq\.example\.com/)
+  assert.match(deleted.body, /live\\\.example\\\.com\\\/ok response-replace-regex foo bar/)
+})
+
+test('Stash translates jq IN(...) filters to jaq-compatible any(...) expressions', async () => {
+  const source = [
+    '[Rewrite]',
+    'response if ${url} ~= /^https:\\/\\/a\\.example\\.com\\// then response.json.jq(`.data |= with_entries(if .key | IN("show", "event_list") then .value = [] else . end)`)',
+    'response if ${url} ~= /^https:\\/\\/b\\.example\\.com\\// then response.json.jq(`.items |= map(select(IN(.kind; "ad", "promo") | not)) | .note = "literal IN(1, 2)"`)',
+    'response if ${url} ~= /^https:\\/\\/c\\.example\\.com\\// then response.json.jq(`def IN(s): any(s == .; .); .x | IN("a", "b")`)',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride')
+  assert.ok(stash.body.includes('.key | any(("show", "event_list") == .; .)'))
+  assert.ok(stash.body.includes('any((.kind) == ("ad", "promo"); .) | not'))
+  assert.ok(stash.body.includes('.note = "literal IN(1, 2)"'))
+  assert.ok(stash.body.includes('def IN(s): any(s == .; .); .x | IN("a", "b")'))
+  assert.doesNotMatch(JSON.stringify(stash.notifications), /不支持以下内容/)
+
+  const surge = await convert(source, 'surge-module')
+  assert.ok(surge.body.includes('.key | IN("show", "event_list")'))
+})
+
+test('Stash normalizes nested logical rule operators and supports documented Stash rule types', async () => {
+  const source = [
+    '[Rule]',
+    'AND, ((IP-CIDR, 110.249.199.75/32, no-resolve), (DEST-PORT, 6443)), REJECT-NO-DROP',
+    'AND, ((SRC-IP-CIDR, 192.168.1.0/24), (DOMAIN-SUFFIX, example.com)), DIRECT',
+    'DOMAIN-REGEX,^ad\\..*\\.example\\.com$,REJECT',
+    'GEOIP,CN,DIRECT,no-resolve',
+    'PROTOCOL,QUIC,REJECT',
+    'NETWORK,UDP,DIRECT',
+    'SRC-IP-CIDR,192.168.1.0/24,DIRECT',
+    'SRC-PORT,52000,DIRECT',
+    'PROCESS-NAME,Telegram,DIRECT',
+    'URL-REGEX,^https://direct\\.example\\.com/,DIRECT',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride')
+  assert.match(stash.body, /- AND,\(\(IP-CIDR,110\.249\.199\.75\/32,no-resolve\),\(DST-PORT,6443\)\),REJECT\n/)
+  assert.match(stash.body, /- AND,\(\(SRC-IP,192\.168\.1\.0\/24\),\(DOMAIN-SUFFIX,example\.com\)\),DIRECT\n/)
+  assert.match(stash.body, /- DOMAIN-REGEX,\^ad\\\.\.\*\\\.example\\\.com\$,REJECT/)
+  assert.match(stash.body, /- GEOIP,CN,DIRECT,no-resolve/)
+  assert.match(stash.body, /- PROTOCOL,QUIC,REJECT/)
+  assert.match(stash.body, /- NETWORK,UDP,DIRECT/)
+  assert.match(stash.body, /- SRC-IP,192\.168\.1\.0\/24,DIRECT/)
+  assert.match(stash.body, /- SRC-PORT,52000,DIRECT/)
+  assert.match(stash.body, /- PROCESS-NAME,Telegram,DIRECT/)
+  assert.match(stash.body, /- URL-REGEX,\^https:\/\/direct\\\.example\\\.com\/,DIRECT/)
+  assert.doesNotMatch(stash.body, /DEST-PORT|SRC-IP-CIDR/)
+  assert.doesNotMatch(JSON.stringify(stash.notifications), /不支持以下内容/)
+})
+
+test('Stash avoids duplicate script-providers for shared request/response URLs and quotes star cron expressions', async () => {
+  const source = [
+    '[Script]',
+    'shared-req = type=http-request, pattern=^https:\\/\\/example\\.com\\/a, script-path=https://example.com/shared.js',
+    'shared-res = type=http-response, pattern=^https:\\/\\/example\\.com\\/b, script-path=https://example.com/shared.js, requires-body=1',
+    'tick = type=cron, cronexp="*/5 * * * *", script-path=https://example.com/tick.js, engine=webview',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride', {}, 'surge-module')
+  const providerNames = [...stash.body.slice(stash.body.indexOf('script-providers:')).matchAll(/^  "([^"]+)":$/gm)].map(
+    m => m[1]
+  )
+  assert.equal(providerNames.length, new Set(providerNames).size)
+  assert.equal(providerNames.length, 3)
+  assert.match(stash.body, /url: https:\/\/example\.com\/shared\.js$/m)
+  assert.match(stash.body, /url: http:\/\/script\.hub\/convert\/_start_\/https:\/\/example\.com\/shared\.js\/_end_\/shared\.js\?type=stash-script&target=stash-script&stashDoneFix=true$/m)
+  assert.match(stash.body, /cron: "\*\/5 \* \* \* \*"\n      engine: webkit/)
+})
+
+test('Loon v2 URL regex capture bindings (as name) map to redirect and url.replace targets', async () => {
+  const source = [
+    '[Rewrite]',
+    'request if ${url} ~= /^https:\\/\\/spclient\\.example\\.com\\/artist\\/(.*)&platform=iphone/i as urlMatch then url.replace("https://spclient.example.com/artist/${urlMatch.1}&platform=ipad")',
+    'request if ${url} ~= /^(http:\\/\\/vg\\.example\\.com\\/topic\\?a=)false(&b=1$)/i as urlMatch then redirect(302, "${urlMatch.1}true${urlMatch.2}")',
+    'request if ${url} ~= /^https:\\/\\/num\\.example\\.com\\/(\\d+)/ as m then redirect(307, "https://num.example.com/${m.1}0")',
+    'request if ${url} ~= /^https:\\/\\/bad-header\\.example\\.com\\/(\\d+)/ as item then request.header.set("X-Id", "${item.1}")',
+    'request if ${url} ~= /^https:\\/\\/bad-ref\\.example\\.com\\/(.*)/ as item then redirect(302, "https://x/${other.1}")',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride')
+  assert.ok(stash.body.includes('https://spclient.example.com/artist/$1&platform=ipad transparent'))
+  assert.ok(stash.body.includes('$1true$2 302'))
+  assert.ok(stash.body.includes('https://num.example.com/${1}0 307'))
+  assert.doesNotMatch(stash.body, /bad-header|bad-ref/)
+  assert.match(JSON.stringify(stash.notifications), /仅支持用于 url\.replace 和 redirect/)
+  assert.match(JSON.stringify(stash.notifications), /无法等价转换的 Loon v2 变量：\$\{other\.1\}/)
+
+  const surge = await convert(source, 'surge-module')
+  assert.ok(surge.body.includes('https://spclient.example.com/artist/$1&platform=ipad header'))
+  assert.ok(surge.body.includes('$1true$2 302'))
+})
+
+test('Loon v2 json.replace and json.add accept JSON object and array literals', async () => {
+  const source = [
+    '[Rewrite]',
+    'response if ${url} ~= /^https:\\/\\/obj\\.example\\.com\\/cfg$/i then response.json.replace("data", {})',
+    'response if ${url} ~= /^https:\\/\\/arr\\.example\\.com\\/cfg$/i then response.json.add("items", [1, {"ok": true}])',
+    'response if ${url} ~= /^https:\\/\\/batch\\.example\\.com\\/cfg$/i then response.json.replace(["a", "b"], [{}, []])',
+  ].join('\n')
+
+  for (const target of ['stash-stoverride', 'surge-module', 'shadowrocket-module']) {
+    const { body, notifications } = await convert(source, target)
+    assert.ok(body.includes('setpath(["data"]; {})'), target)
+    assert.ok(body.includes('setpath(["items"]; [1,{"ok":true}])'), target)
+    assert.ok(body.includes('setpath(["a"]; {})'), target)
+    assert.ok(body.includes('setpath(["b"]; [])'), target)
+    assert.doesNotMatch(JSON.stringify(notifications), /不支持以下内容/)
+  }
 })
