@@ -1487,7 +1487,8 @@ if (binaryInfo != null && binaryInfo.length > 0) {
       ) &&
       isStashiOS
     ) {
-      rules.push(mark + noteK2 + '- ' + ruletype + ',' + rulevalue + ',' + rulepolicy + rulenore)
+      const stashRuleValue = /^domain-regex$/i.test(ruletype) ? sanitizeStashRegex(rulevalue) : rulevalue
+      rules.push(mark + noteK2 + '- ' + ruletype + ',' + stashRuleValue + ',' + rulepolicy + rulenore)
     } else if (/src-port/i.test(ruletype) && (isSurgeiOS || isLooniOS)) {
       rules.push(mark + noteK + ruletype + ',' + rulevalue + ',' + rulepolicy + rulepm)
     } else if (
@@ -1509,9 +1510,9 @@ if (binaryInfo != null && binaryInfo.length > 0) {
         Urx2Reject = ''
       }
 
-      URLRewrite.push(mark + noteK4 + '- >-' + noteKn6 + rulevalue + ' - reject' + Urx2Reject)
+      URLRewrite.push(mark + noteK4 + '- >-' + noteKn6 + normalizeTargetUrlPattern(rulevalue) + ' - reject' + Urx2Reject)
     } else if (/url-regex/i.test(ruletype) && isStashiOS) {
-      rules.push(mark + noteK2 + '- ' + ruletype + ',' + rulevalue + ',' + rulepolicy)
+      rules.push(mark + noteK2 + '- ' + ruletype + ',' + sanitizeStashRegex(rulevalue) + ',' + rulepolicy)
     } else {
       otherRule.push(ori)
     }
@@ -1652,13 +1653,16 @@ if (binaryInfo != null && binaryInfo.length > 0) {
         let hdtype = isResponseHeaderRewrite ? ' response-' : ' request-'
         x = x.replace(/^http-(?:request|response)\s+/, '').replace(/\s+header-/, hdtype)
         // Stash 按空白分隔 Header 名称和正则，最后一个参数(值)取到行尾；Surge 的引号需要去掉
-        const [, hdprefix, hdargs] = x.match(/^(\S+\s+\S+)\s*(.*)$/) || [, x, '']
+        const [, hdUrl, hdAction, hdargs] = x.match(/^(\S+)\s+(\S+)\s*(.*)$/) || [, x, '', '']
         const hdfields = splitLegacyLoonV2Fields(hdargs).map(unquoteStashField)
         if (hdfields.slice(0, -1).some(field => !field || /\s/.test(field))) {
           otherRule.push(`${rwhdBox[i].x} [Stash Header Rewrite 无法表示包含空白的名称或正则]`)
           break
         }
-        x = [hdprefix, ...hdfields].join(' ')
+        if (/^(?:request|response)-replace-regex$/i.test(hdAction) && hdfields.length >= 2) {
+          hdfields[1] = sanitizeStashRegex(hdfields[1])
+        }
+        x = [normalizeTargetUrlPattern(hdUrl), hdAction, ...hdfields].filter(Boolean).join(' ')
         HeaderRewrite.push(stashMark + `${noteK4}- >-${noteKn6}` + x)
         break
       }
@@ -2091,7 +2095,7 @@ if (binaryInfo != null && binaryInfo.length > 0) {
           mark +
             noteK4 +
             '- match: ' +
-            jsptn +
+            sanitizeStashRegex(jsptn) +
             noteKn6 +
             'name: ' +
             JSON.stringify(jsname) +
@@ -2259,7 +2263,7 @@ ${MITM}
             }
             continue
           }
-          expression = fields.join(' ')
+          expression = fields.map((field, index) => (index % 2 === 0 ? sanitizeStashRegex(field) : field)).join(' ')
         }
         if (/-jq$/.test(type)) {
           expression = normalizeStashJqExpression(expression)
@@ -3783,7 +3787,7 @@ async function normalizeLoonV2RewriteLine(line, targetApp, sourceNum, markOverri
           result = { unsupported: true, reason: 'Stash 正则 Body Rewrite 无法可靠表示空参数或包含空白的参数' }
           return result
         }
-        rule.stashValue = fields.join(' ')
+        rule.stashValue = [sanitizeStashRegex(fields[0]), fields[1]].join(' ')
       }
       const mark = markOverride === undefined ? getMark(sourceNum, body) : markOverride
       for (const map of MapLocal.splice(lengths[0])) {
@@ -4292,9 +4296,42 @@ function normalizeScriptArgument(jsarg, targetApp) {
 // preserve the original pattern for Loon and make that shorthand
 // order-insensitive only in those outputs. The narrow key-shaped match avoids
 // rewriting regex operators or arbitrary escaped question marks.
+// Stash 正则引擎（如 Rust fancy-regex）会直接拒绝无法识别的字母转义（如误写的 \c、\q）和 \Z；
+// 逐字符处理，避免误伤 \\c，并将非标准字母转义还原为字面字符、将类外 \Z 归一为 \z。
+function sanitizeStashRegex(pattern) {
+  const source = `${pattern ?? ''}`
+  if (!source.includes('\\')) return source
+  let output = ''
+  let inClass = false
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    if (ch === '\\' && i + 1 < source.length) {
+      const next = source[i + 1]
+      if (!inClass && next === 'Z') {
+        output += '\\z'
+      } else if (/^[cijlmoqyCFIJLMOTY]$/.test(next)) {
+        output += next
+      } else {
+        output += '\\' + next
+      }
+      i++
+      continue
+    }
+    if (!inClass && ch === '[') {
+      inClass = true
+    } else if (inClass && ch === ']') {
+      inClass = false
+    }
+    output += ch
+  }
+  return output
+}
+
 function normalizeTargetUrlPattern(pattern, target = targetApp) {
   if (!pattern || !['surge-module', 'shadowrocket-module', 'stash-stoverride'].includes(target)) return pattern
-  return `${pattern}`.replace(/\\\?([A-Za-z_][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-])/g, '\\?(?:[^#?&]+&)*$1')
+  let normalized = `${pattern}`.replace(/\\\?([A-Za-z_][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-])/g, '\\?(?:[^#?&]+&)*$1')
+  if (target === 'stash-stoverride') normalized = sanitizeStashRegex(normalized)
+  return normalized
 }
 
 function normalizeTargetRewriteLine(line, target = targetApp) {
@@ -5396,9 +5433,14 @@ function getQxReInfo(x, y, mark) {
 }
 
 function getHn(x, arr, addMethod, toggleKey = '') {
+  const eqIndex = x.indexOf('=')
+  if (eqIndex === -1) return addMethod
   let hnBox2 = x
-    .replace(/\s|%.+%/g, '')
-    .split('=')[1]
+    .slice(eqIndex + 1)
+    .replace(/%[^%]+%/g, '')
+    // 合并多段插件漏掉换行时会出现 "foo.comhostname = bar.com"，拆分而不是按第一个 "=" 截断后续主机名
+    .replace(/(?:hostname|force-http-engine-hosts|skip-proxy|always-real-ip|real-ip)\s*=\s*/gi, ',')
+    .replace(/\s+/g, '')
     .split(/,/)
   for (let i = 0; i < hnBox2.length; i++) {
     hnBox2[i].length > 0 && arr.push(toggleKey ? { value: hnBox2[i], toggleKey } : hnBox2[i])

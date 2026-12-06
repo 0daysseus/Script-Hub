@@ -1817,3 +1817,45 @@ test('Loon v2 json.replace and json.add accept JSON object and array literals', 
     assert.doesNotMatch(JSON.stringify(notifications), /不支持以下内容/)
   }
 })
+
+test('Stash sanitizes invalid regex letter escapes and \\Z across rewrite, mock, script, and rule entries', async () => {
+  const source = [
+    '[Rule]',
+    'DOMAIN-REGEX,^ad\\.kfc\\.com.\\cn$,REJECT',
+    'URL-REGEX,^https?:\\/\\/direct\\.example\\.com.\\cn\\/ok\\Z,DIRECT',
+    'URL-REGEX,^https?:\\/\\/rej\\.example\\.com.\\cn\\/ad,REJECT',
+    '[Rewrite]',
+    'request if ${url} ~= /^https?:\\/\\/res\\.kfc\\.com.\\cn\\/advertisement\\//i then reject(404)',
+    'response if ${url} ~= /^https?:\\/\\/body\\.example\\.com.\\cn\\//i then response.body.replace(/bad\\qtoken/, "ok")',
+    'request if ${url} ~= /^https?:\\/\\/hdr\\.example\\.com.\\cn\\//i then request.header.replace_regex("X-Test", /foo\\mbar/, "baz")',
+    'response if ${url} ~= /^https?:\\/\\/mock\\.example\\.com.\\cn\\//i then response.body.mock("json", `{"ok":1}`, 200)',
+    'request if ${url} ~= /^https?:\\/\\/keep\\.example\\.com\\/\\\\c\\/\\d+\\/\\w+/i then reject(200)',
+    '[Script]',
+    'http-response ^https?:\\/\\/js\\.example\\.com.\\cn\\/api\\Z script-path=https://example.com/a.js, tag=s1',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride')
+  assert.match(stash.body, /- DOMAIN-REGEX,\^ad\\\.kfc\\\.com\.cn\$,REJECT/)
+  assert.match(stash.body, /- URL-REGEX,\^https\?:\\\/\\\/direct\\\.example\\\.com\.cn\\\/ok\\z,DIRECT/)
+  assert.ok(stash.body.includes('(?i)^https?:\\/\\/res\\.kfc\\.com.cn\\/advertisement\\/ - reject\n'))
+  assert.ok(stash.body.includes('^https?:\\/\\/rej\\.example\\.com.cn\\/ad - reject'))
+  assert.ok(stash.body.includes('(?i)^https?:\\/\\/body\\.example\\.com.cn\\/ response-replace-regex badqtoken ok'))
+  assert.ok(stash.body.includes('(?i)^https?:\\/\\/hdr\\.example\\.com.cn\\/ request-replace-regex X-Test foombar baz'))
+  assert.ok(stash.body.includes('match: "(?i)^https?:\\\\/\\\\/mock\\\\.example\\\\.com.cn\\\\/"'))
+  assert.ok(stash.body.includes('(?i)^https?:\\/\\/keep\\.example\\.com\\/\\\\c\\/\\d+\\/\\w+ - reject-200'))
+  assert.ok(stash.body.includes('- match: ^https?:\\/\\/js\\.example\\.com.cn\\/api\\z'))
+  assert.doesNotMatch(stash.body, /(?<!\\)\\c/)
+})
+
+test('getHn splits concatenated hostname directives without truncating or corrupting MITM entries', async () => {
+  const source = [
+    '[MITM]',
+    'hostname = %APPEND% a.example.com, b.51job*.comhostname = c.example.com, d.example.comhostname = %APPEND% e.example.com',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride')
+  for (const host of ['a.example.com', 'b.51job*.com', 'c.example.com', 'd.example.com', 'e.example.com']) {
+    assert.ok(stash.body.includes(`- "${host}"`), `missing host ${host}`)
+  }
+  assert.doesNotMatch(stash.body, /comhostname/)
+})
