@@ -1859,3 +1859,29 @@ test('getHn splits concatenated hostname directives without truncating or corrup
   }
   assert.doesNotMatch(stash.body, /comhostname/)
 })
+
+test('Stash normalizes invalid DOMAIN/DOMAIN-SUFFIX payloads (leading hyphen, dot, wildcard, IPv4) and drops unfixable domains', async () => {
+  const source = [
+    '[Rule]',
+    'DOMAIN-SUFFIX,-normal-lq.zijieapi.com,REJECT',
+    'DOMAIN-SUFFIX,.leading.example.com,REJECT',
+    'DOMAIN-SUFFIX,a*b.example.com,REJECT',
+    'DOMAIN,1.2.3.4,REJECT',
+    'DOMAIN-SUFFIX,a..b.example.com,REJECT',
+    'DOMAIN,-bad.example.com,REJECT',
+    'AND,((DOMAIN-SUFFIX,-nested-lq.zijieapi.com),(DOMAIN,.ok.example.com)),REJECT',
+    'AND,((DOMAIN,bad-.example.com),(DOMAIN,ok.example.com)),REJECT',
+    'DOMAIN-SUFFIX,_dmarc.example.com,DIRECT',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride')
+  assert.match(stash.body, /- DOMAIN-WILDCARD,\*-normal-lq\.zijieapi\.com,REJECT\n/)
+  assert.match(stash.body, /- DOMAIN-SUFFIX,leading\.example\.com,REJECT\n/)
+  assert.match(stash.body, /- DOMAIN-WILDCARD,a\*b\.example\.com,REJECT\n/)
+  assert.match(stash.body, /- IP-CIDR,1\.2\.3\.4\/32,REJECT,no-resolve\n/)
+  assert.match(stash.body, /- AND,\(\(DOMAIN-WILDCARD,\*-nested-lq\.zijieapi\.com\),\(DOMAIN,ok\.example\.com\)\),REJECT\n/)
+  assert.match(stash.body, /- DOMAIN-SUFFIX,_dmarc\.example\.com,DIRECT\n/)
+  assert.doesNotMatch(stash.body, /DOMAIN-SUFFIX,-normal-lq|a\.\.b\.example\.com|DOMAIN,-bad\.example\.com|bad-\.example\.com/)
+  assert.match(JSON.stringify(stash.notifications), /a\.\.b\.example\.com/)
+  assert.match(JSON.stringify(stash.notifications), /bad-\.example\.com/)
+})

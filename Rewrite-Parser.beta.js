@@ -1480,13 +1480,30 @@ if (binaryInfo != null && binaryInfo.length > 0) {
     } else if (/^(?:and|or|not)$/i.test(ruletype) && !isStashiOS) {
       rules.push(ori)
     } else if (/^(?:and|or|not)$/i.test(ruletype) && isStashiOS) {
-      rules.push(mark + noteK2 + '- ' + normalizeStashLogicalRule(ori, modistatus == 'yes' ? rulepolicy : ''))
+      const normalizedLogical = normalizeStashLogicalRule(ori, modistatus == 'yes' ? rulepolicy : '')
+      if (normalizedLogical) {
+        rules.push(mark + noteK2 + '- ' + normalizedLogical)
+      } else if (noteK != '#') {
+        otherRule.push(ori)
+      }
     } else if (
       /^(?:domain(?:-suffix|-keyword|-wildcard|-regex)?|geoip|ip-(?:asn|cidr6?)|dst-port|src-ip|src-port|protocol|network|process-(?:name|path)|user-agent)$/i.test(
         ruletype
       ) &&
       isStashiOS
     ) {
+      if (/^domain(?:-suffix)?$/i.test(ruletype)) {
+        const normalizedDomain = normalizeStashDomainRule(ruletype, rulevalue)
+        if (!normalizedDomain) {
+          if (noteK != '#') otherRule.push(ori)
+          continue
+        }
+        ruletype = normalizedDomain.ruletype
+        rulevalue = normalizedDomain.rulevalue
+        if (normalizedDomain.addNoResolve && !/no-resolve/i.test(rulenore)) {
+          rulenore = ',no-resolve' + rulenore
+        }
+      }
       const stashRuleValue = /^domain-regex$/i.test(ruletype) ? sanitizeStashRegex(rulevalue) : rulevalue
       rules.push(mark + noteK2 + '- ' + ruletype + ',' + stashRuleValue + ',' + rulepolicy + rulenore)
     } else if (/src-port/i.test(ruletype) && (isSurgeiOS || isLooniOS)) {
@@ -3621,6 +3638,58 @@ function normalizeStashJqExpression(expression) {
   return output
 }
 
+// Stash 5.x 对 DOMAIN / DOMAIN-SUFFIX 域名标签执行严格校验（拒绝前导点、空标签、首尾为 "-" 的标签、IPv4 字面量与通配符）。
+function isValidStashDomain(value) {
+  const raw = `${value ?? ''}`.trim()
+  if (!raw || /\s/.test(raw)) return false
+  if (/[{}]/.test(raw)) return true
+  if (raw.startsWith('.')) return false
+  const stripped = raw.endsWith('.') ? raw.slice(0, -1) : raw
+  if (!stripped || stripped.length > 253) return false
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(stripped)) return false
+  return stripped
+    .split('.')
+    .every(
+      label =>
+        label.length > 0 &&
+        label.length <= 63 &&
+        /^[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$/.test(label)
+    )
+}
+
+function normalizeStashDomainRule(ruletype, rulevalue) {
+  const type = `${ruletype ?? ''}`.toUpperCase()
+  const raw = `${rulevalue ?? ''}`.trim()
+  if (!raw || /\s/.test(raw)) return null
+  if (/[{}]/.test(raw)) return { ruletype: type, rulevalue: raw }
+  const normalized = raw.startsWith('.') && !raw.startsWith('..') ? raw.slice(1) : raw
+  if (isValidStashDomain(normalized)) {
+    return { ruletype: type, rulevalue: normalized }
+  }
+  // 如 DOMAIN-SUFFIX,-normal-lq.zijieapi.com（常见广告后缀写法）会被 Stash 报 invalid domain，等价转为 DOMAIN-WILDCARD
+  if (
+    type === 'DOMAIN-SUFFIX' &&
+    normalized.startsWith('-') &&
+    !normalized.includes('..') &&
+    /^[-A-Za-z0-9._*?]+$/.test(normalized)
+  ) {
+    return { ruletype: 'DOMAIN-WILDCARD', rulevalue: `*${normalized}` }
+  }
+  if (
+    (type === 'DOMAIN-SUFFIX' || type === 'DOMAIN') &&
+    /[*?]/.test(normalized) &&
+    !normalized.includes('..') &&
+    /^[-A-Za-z0-9._*?]+$/.test(normalized)
+  ) {
+    return { ruletype: 'DOMAIN-WILDCARD', rulevalue: normalized }
+  }
+  const ipv4Parts = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (ipv4Parts && ipv4Parts.slice(1).every(part => Number(part) <= 255)) {
+    return { ruletype: 'IP-CIDR', rulevalue: `${normalized}/32`, addNoResolve: true }
+  }
+  return null
+}
+
 // Stash 逻辑规则子规则不支持 DEST-PORT / SRC-IP-CIDR，需与顶层规则一致归一化，并去掉已注释前导 #
 function normalizeStashLogicalRule(ori, overridePolicy = '') {
   let rule = `${ori ?? ''}`
@@ -3629,6 +3698,17 @@ function normalizeStashLogicalRule(ori, overridePolicy = '') {
     .replace(/\(\s*DEST-PORT\s*,/gi, '(DST-PORT,')
     .replace(/\(\s*SRC-IP-CIDR\s*,/gi, '(SRC-IP,')
     .replace(/,\s*extended-matching\b/gi, '')
+  let invalidSubRule = false
+  rule = rule.replace(/\(\s*(DOMAIN(?:-SUFFIX)?)\s*,\s*([^,()]+?)\s*\)/gi, (_, subType, subVal) => {
+    const normalized = normalizeStashDomainRule(subType, subVal)
+    if (!normalized) {
+      invalidSubRule = true
+      return `(${subType},${subVal})`
+    }
+    const suffix = normalized.addNoResolve ? ',no-resolve' : ''
+    return `(${normalized.ruletype},${normalized.rulevalue}${suffix})`
+  })
+  if (invalidSubRule) return null
   const closeIdx = rule.lastIndexOf(')')
   if (closeIdx === -1) return rule
   const head = rule.slice(0, closeIdx + 1)
