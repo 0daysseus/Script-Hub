@@ -319,6 +319,8 @@ const mockRegex = /\s+(?:data-type|status-code|header|data|data-path|mock-data-i
 
 const STASH_META_KEYS = ['name', 'desc', 'openUrl', 'author', 'homepage', 'icon', 'category', 'date', 'version']
 const STASH_EVENT_NAMES = new Set(['network-changed', 'engine-started', 'profile-reloaded', 'notification'])
+const STASH_PROTOCOL_NAMES = new Set(['TCP', 'UDP', 'HTTP', 'TLS', 'QUIC', 'STUN', 'MTPROTO'])
+const STASH_PROTOCOL_ALIASES = { HTTPS: 'TLS', 'UDP-QUIC': 'QUIC' }
 const STASH_ARGUMENTS_PLACEHOLDER = '#__SCRIPT_HUB_STASH_ARGUMENTS__'
 const TINY_GIF_BASE64 = 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 
@@ -1503,6 +1505,13 @@ if (binaryInfo != null && binaryInfo.length > 0) {
         if (normalizedDomain.addNoResolve && !/no-resolve/i.test(rulenore)) {
           rulenore = ',no-resolve' + rulenore
         }
+      } else if (/^protocol$/i.test(ruletype)) {
+        const normalizedProtocol = normalizeStashProtocol(rulevalue)
+        if (!normalizedProtocol) {
+          if (noteK != '#') otherRule.push(ori)
+          continue
+        }
+        rulevalue = normalizedProtocol
       }
       const stashRuleValue = /^domain-regex$/i.test(ruletype) ? sanitizeStashRegex(rulevalue) : rulevalue
       rules.push(mark + noteK2 + '- ' + ruletype + ',' + stashRuleValue + ',' + rulepolicy + rulenore)
@@ -3690,6 +3699,16 @@ function normalizeStashDomainRule(ruletype, rulevalue) {
   return null
 }
 
+// Stash 5.x 仅支持 TCP/UDP/HTTP/TLS/QUIC/STUN/MTPROTO；Surge/Loon 的 HTTPS 对应 TLS，UDP-QUIC 对应 QUIC。
+function normalizeStashProtocol(value) {
+  const raw = `${value ?? ''}`.trim()
+  if (!raw) return null
+  if (/[{}]/.test(raw)) return raw
+  const upper = raw.toUpperCase()
+  const mapped = STASH_PROTOCOL_ALIASES[upper] || upper
+  return STASH_PROTOCOL_NAMES.has(mapped) ? mapped : null
+}
+
 // Stash 逻辑规则子规则不支持 DEST-PORT / SRC-IP-CIDR，需与顶层规则一致归一化，并去掉已注释前导 #
 function normalizeStashLogicalRule(ori, overridePolicy = '') {
   let rule = `${ori ?? ''}`
@@ -3707,6 +3726,14 @@ function normalizeStashLogicalRule(ori, overridePolicy = '') {
     }
     const suffix = normalized.addNoResolve ? ',no-resolve' : ''
     return `(${normalized.ruletype},${normalized.rulevalue}${suffix})`
+  })
+  rule = rule.replace(/\(\s*PROTOCOL\s*,\s*([^,()]+?)\s*\)/gi, (_, proto) => {
+    const normalized = normalizeStashProtocol(proto)
+    if (!normalized) {
+      invalidSubRule = true
+      return `(PROTOCOL,${proto})`
+    }
+    return `(PROTOCOL,${normalized})`
   })
   if (invalidSubRule) return null
   const closeIdx = rule.lastIndexOf(')')

@@ -1885,3 +1885,28 @@ test('Stash normalizes invalid DOMAIN/DOMAIN-SUFFIX payloads (leading hyphen, do
   assert.match(JSON.stringify(stash.notifications), /a\.\.b\.example\.com/)
   assert.match(JSON.stringify(stash.notifications), /bad-\.example\.com/)
 })
+
+test('Stash maps Surge/Loon PROTOCOL aliases (HTTPS->TLS, UDP-QUIC->QUIC) and drops unsupported protocols', async () => {
+  const source = [
+    '[Rule]',
+    'AND,((DOMAIN,api.m.jd.com,extended-matching),(DEST-PORT,443),(NOT,((PROTOCOL,HTTPS)))),REJECT-NO-DROP',
+    'AND,((DOMAIN-SUFFIX,jd.com),(PROTOCOL,UDP-QUIC)),REJECT',
+    'PROTOCOL,HTTPS,DIRECT',
+    'PROTOCOL,UDP-QUIC,REJECT',
+    'PROTOCOL,DOH,REJECT',
+    'AND,((DOMAIN,dns.example.com),(PROTOCOL,DOQ)),REJECT',
+    'PROTOCOL,TLS,DIRECT',
+  ].join('\n')
+
+  const stash = await convert(source, 'stash-stoverride', {}, 'surge-module')
+  assert.match(stash.body, /- AND,\(\(DOMAIN,api\.m\.jd\.com\),\(DST-PORT,443\),\(NOT,\(\(PROTOCOL,TLS\)\)\)\),REJECT\n/)
+  assert.match(stash.body, /- AND,\(\(DOMAIN-SUFFIX,jd\.com\),\(PROTOCOL,QUIC\)\),REJECT\n/)
+  assert.match(stash.body, /- PROTOCOL,TLS,DIRECT\n/)
+  assert.match(stash.body, /- PROTOCOL,QUIC,REJECT\n/)
+  assert.doesNotMatch(stash.body, /PROTOCOL,(?:HTTPS|UDP-QUIC|DOH|DOQ)/)
+  assert.match(JSON.stringify(stash.notifications), /PROTOCOL,DOH,REJECT/)
+  assert.match(JSON.stringify(stash.notifications), /PROTOCOL,DOQ/)
+
+  const surge = await convert(source, 'surge-module', {}, 'surge-module')
+  assert.match(surge.body, /PROTOCOL,HTTPS,DIRECT/)
+})
